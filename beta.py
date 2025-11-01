@@ -1186,9 +1186,11 @@ def generate_tts_audio(job_id: str, script_lines: List[Dict], config: Dict) -> T
         # --- 4. Convert to sentence-level timestamps (for clip timing) ---
         sentence_timestamps = convert_word_to_sentence_timestamps(word_timestamps, script_lines)
         
-        # --- 5. CRITICAL: Embed word data for subtitle generation ---
+        # --- 5. CRITICAL: Embed word data + full text for subtitle generation ---
         for sentence in sentence_timestamps:
             sentence['word_timestamps'] = word_timestamps
+            sentence['script_lines'] = script_lines
+            sentence['full_text'] = full_text  # For punctuation detection
 
         return audio_data, sentence_timestamps
 
@@ -1199,20 +1201,56 @@ def generate_tts_audio(job_id: str, script_lines: List[Dict], config: Dict) -> T
 # ============================================================================
 # NEW: Helper Functions for Word-Based Subtitles
 # ============================================================================
-def group_words_into_chunks(word_timestamps: List[Dict], words_per_chunk: int = 3) -> List[Dict]:
+def group_words_into_chunks(word_timestamps: List[Dict], words_per_chunk: int = 3, 
+                            script_lines: List[Dict] = None) -> List[Dict]:
     """
     Group word-level timestamps into 2-3 word chunks for YouTube Shorts style subtitles.
-    Example: "Hello world how are you doing" -> ["Hello world how", "are you doing"]
+    Preserves original punctuation from script and adds periods at sentence ends.
+    Example: "Hello world, how are you" -> ["Hello world,", "how are you."]
     """
     chunks = []
     
+    # Build punctuation map from original script lines
+    punct_map = {}  # Maps word index -> punctuation
+    word_idx = 0
+    
+    if script_lines:
+        import re
+        for line in script_lines:
+            text = line.get('text', '')
+            # Extract words with their punctuation
+            words_in_line = re.findall(r'\S+', text)
+            
+            for word_with_punct in words_in_line:
+                # Check if word has punctuation
+                if word_with_punct[-1] in '.,!?;':
+                    punct_map[word_idx] = word_with_punct[-1]
+                word_idx += 1
+            
+            # Mark end of sentence for period (if not already punctuated)
+            if word_idx > 0 and (word_idx - 1) not in punct_map:
+                punct_map[word_idx - 1] = '.'
+    
+    # Group words into chunks
     for i in range(0, len(word_timestamps), words_per_chunk):
         chunk_words = word_timestamps[i:i+words_per_chunk]
         
         if not chunk_words:
             continue
         
-        text = " ".join([w['value'] for w in chunk_words])
+        # Build text with original punctuation
+        text_parts = []
+        for j, w in enumerate(chunk_words):
+            word = w['value']
+            global_idx = i + j
+            
+            # Add punctuation if this word has it in original script
+            if global_idx in punct_map:
+                text_parts.append(word + punct_map[global_idx])
+            else:
+                text_parts.append(word)
+        
+        text = " ".join(text_parts)
         start = chunk_words[0]['start']
         end = chunk_words[-1]['end']
         
@@ -1224,6 +1262,59 @@ def group_words_into_chunks(word_timestamps: List[Dict], words_per_chunk: int = 
         })
     
     return chunks
+
+
+def save_video_history(user_id: str, job_id: str, topic: str, config: Dict):
+    """Save video metadata to history (limit 5 per user)"""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    
+    # Insert new record
+    cursor.execute("""
+        INSERT INTO user_video_history (user_id, job_id, topic, created_at, config)
+        VALUES (?, ?, ?, ?, ?)
+    """, (user_id, job_id, topic, datetime.now().isoformat(), json.dumps(config)))
+    
+    # Keep only last 5 videos (delete oldest)
+    cursor.execute("""
+        DELETE FROM user_video_history
+        WHERE user_id = ?
+        AND id NOT IN (
+            SELECT id FROM user_video_history
+            WHERE user_id = ?
+            ORDER BY created_at DESC
+            LIMIT 5
+        )
+    """, (user_id, user_id))
+    
+    conn.commit()
+    conn.close()
+    db_volume.commit()
+
+def get_user_video_history(user_id: str) -> List[Dict]:
+    """Get user's last 5 videos"""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    
+    cursor.execute("""
+        SELECT job_id, topic, created_at, config
+        FROM user_video_history
+        WHERE user_id = ?
+        ORDER BY created_at DESC
+        LIMIT 5
+    """, (user_id,))
+    
+    videos = []
+    for row in cursor.fetchall():
+        videos.append({
+            'job_id': row[0],
+            'topic': row[1],
+            'created_at': row[2],
+            'config': json.loads(row[3])
+        })
+    
+    conn.close()
+    return videos
 
 
 def generate_ass_subtitles(subtitle_chunks: List[Dict], output_path: str):
@@ -1295,7 +1386,6 @@ def generate_srt_from_chunks(subtitle_chunks: List[Dict]) -> str:
         srt_content += f"{chunk['text']}\n\n"
     
     return srt_content
-
 
 
 def convert_word_to_sentence_timestamps(word_timestamps: List[Dict], script_lines: List[Dict]) -> List[Dict]:
@@ -1906,23 +1996,26 @@ def create_video(job_id: str, script_lines: List[Dict], audio_data: bytes,
                  config: Dict) -> Optional[bytes]:
     import os
     import subprocess
-    from moviepy.editor import (
-        ImageClip, VideoFileClip, concatenate_videoclips, AudioFileClip, vfx
-    )
 
-    update_job_status(job_id, 4, 85, 'Assembling video...')
+    update_job_status(job_id, 4, 85, 'Assembling video with FFmpeg...')
 
     try:
         # Write audio to file
         audio_path = f"/tmp/{job_id}_audio.mp3"
         with open(audio_path, 'wb') as f:
             f.write(audio_data)
-        audio = AudioFileClip(audio_path)
+        
+        # Get audio duration
+        probe_cmd = [
+            'ffprobe', '-v', 'error', '-show_entries', 'format=duration',
+            '-of', 'default=noprint_wrappers=1:nokey=1', audio_path
+        ]
+        audio_duration = float(subprocess.check_output(probe_cmd).decode().strip())
 
         durations = {t["line_number"]: t.get("duration", 4.0) for t in timestamps}
-        clips = []
-
-        # Build media clips (unchanged)
+        
+        # Save all media to disk
+        clip_paths = []
         for i, line in enumerate(script_lines):
             line_num = line["line_number"]
             duration = durations.get(line_num, 4.0)
@@ -1935,99 +2028,159 @@ def create_video(job_id: str, script_lines: List[Dict], audio_data: bytes,
             is_animated = line.get('is_animated', False)
 
             if is_animated:
-                video_path = f"/tmp/{job_id}_line_{line_num}_video.mp4"
-                try:
-                    with open(video_path, 'wb') as f:
-                        f.write(media_bytes)
-                    video_clip = VideoFileClip(video_path).set_duration(duration)
-                    if i == 0:
-                        video_clip = video_clip.fx(vfx.fadein, 0.5)
-                    if i == len(script_lines) - 1:
-                        video_clip = video_clip.fx(vfx.fadeout, 0.5)
-                    clips.append(video_clip)
-                    print(f"✅ Added video for line {line_num}")
-                except Exception as e:
-                    print(f"⚠️ Failed to load video for line {line_num}: {e}")
-                    continue
+                # Save video clip
+                video_path = f"/tmp/{job_id}_clip_{i:03d}.mp4"
+                with open(video_path, 'wb') as f:
+                    f.write(media_bytes)
+                
+                # Trim/extend video to match duration using FFmpeg
+                trimmed_path = f"/tmp/{job_id}_trimmed_{i:03d}.mp4"
+                trim_cmd = [
+                    'ffmpeg', '-i', video_path, '-t', str(duration),
+                    '-c:v', 'libx264', '-preset', 'fast', '-crf', '23',
+                    '-an',  # No audio in clips
+                    '-y', trimmed_path
+                ]
+                subprocess.run(trim_cmd, check=True, capture_output=True)
+                clip_paths.append((trimmed_path, duration, 'video', i))
+                
             else:
-                image_path = f"/tmp/{job_id}_line_{line_num}.png"
-                try:
-                    with open(image_path, 'wb') as f:
-                        f.write(media_bytes)
-                    image_clip = ImageClip(image_path, duration=duration)
-                    image_clip = image_clip.fx(vfx.resize, lambda t: 1 + 0.02 * t)
-                    if i == 0:
-                        image_clip = image_clip.fx(vfx.fadein, 0.5)
-                    if i == len(script_lines) - 1:
-                        image_clip = image_clip.fx(vfx.fadeout, 0.5)
-                    clips.append(image_clip)
-                    print(f"✅ Added image for line {line_num}")
-                except Exception as e:
-                    print(f"⚠️ Failed to load image for line {line_num}: {e}")
-                    continue
+                # Save image
+                image_path = f"/tmp/{job_id}_img_{i:03d}.png"
+                with open(image_path, 'wb') as f:
+                    f.write(media_bytes)
+                
+                # Convert image to video with zoom effect using FFmpeg
+                video_path = f"/tmp/{job_id}_clip_{i:03d}.mp4"
+                
+                # Zoom filter: scale from 1.0 to 1.05 over duration (2% zoom)
+                # Smooth zoom-in using zoompan (slightly slower but better motion)
+                zoom_filter = f"zoompan=z='min(zoom+0.0005,1.05)':d={int(duration*25)}:s=720x1280"
 
-        if not clips:
+                
+                ffmpeg_cmd = [
+                    'ffmpeg',
+                    '-loop', '1', '-i', image_path,
+                    '-t', str(duration),
+                    '-vf', zoom_filter,
+                    '-c:v', 'libx264', '-preset', 'fast', '-crf', '23',
+                    '-pix_fmt', 'yuv420p',
+                    '-y', video_path
+                ]
+                subprocess.run(ffmpeg_cmd, check=True, capture_output=True)
+                clip_paths.append((video_path, duration, 'image', i))
+            
+            print(f"✅ Processed clip {i+1}/{len(script_lines)}")
+
+        if not clip_paths:
             raise Exception("No valid clips to create video")
-        print(f"✅ Successfully loaded {len(clips)} clips")
 
-        # Extend last clip to match audio
-        total_duration = sum(c.duration for c in clips)
-        if total_duration < audio.duration:
-            clips[-1] = clips[-1].set_duration(clips[-1].duration + (audio.duration - total_duration))
+        # Add fade-in to first clip, fade-out to last clip
+        for idx, (path, duration, media_type, i) in enumerate(clip_paths):
+            fade_path = f"/tmp/{job_id}_fade_{i:03d}.mp4"
+            
+            if idx == 0 and idx == len(clip_paths) - 1:
+                # Single clip: both fades
+                fade_filter = f"fade=t=in:st=0:d=0.5,fade=t=out:st={duration-0.5}:d=0.5"
+            elif idx == 0:
+                # First clip: fade in
+                fade_filter = "fade=t=in:st=0:d=0.5"
+            elif idx == len(clip_paths) - 1:
+                # Last clip: fade out
+                fade_filter = f"fade=t=out:st={duration-0.5}:d=0.5"
+            else:
+                # No fade
+                fade_filter = None
+            
+            if fade_filter:
+                fade_cmd = [
+                    'ffmpeg', '-i', path, '-vf', fade_filter,
+                    '-c:v', 'libx264', '-preset', 'fast', '-crf', '23',
+                    '-an', '-y', fade_path
+                ]
+                subprocess.run(fade_cmd, check=True, capture_output=True)
+                clip_paths[idx] = (fade_path, duration, media_type, i)
 
-        # Combine clips
-        final_video = concatenate_videoclips(clips, method="compose", padding=-0.5)
-        final_video = final_video.set_audio(audio).set_duration(audio.duration)
+        # Extend last clip if needed to match audio duration
+        total_duration = sum(d for _, d, _, _ in clip_paths)
+        if total_duration < audio_duration:
+            last_path, last_dur, media_type, i = clip_paths[-1]
+            new_duration = last_dur + (audio_duration - total_duration)
+            extended_path = f"/tmp/{job_id}_extended_{i:03d}.mp4"
+            
+            extend_cmd = [
+                'ffmpeg', '-i', last_path,
+                '-vf', f"tpad=stop_mode=clone:stop_duration={audio_duration - total_duration}",
+                '-c:v', 'libx264', '-preset', 'fast', '-crf', '23',
+                '-an', '-y', extended_path
+            ]
+            subprocess.run(extend_cmd, check=True, capture_output=True)
+            clip_paths[-1] = (extended_path, new_duration, media_type, i)
 
-        # Write video WITHOUT subtitles first
-        temp_video_path = f"/tmp/{job_id}_no_subs.mp4"
-        final_video.write_videofile(
-            temp_video_path,
-            fps=24,
-            codec="libx264",
-            audio_codec="aac",
-            threads=4,
-        )
+        # Create concat file for FFmpeg
+        concat_file = f"/tmp/{job_id}_concat.txt"
+        with open(concat_file, 'w') as f:
+            for path, _, _, _ in clip_paths:
+                f.write(f"file '{path}'\n")
+
+        # Concatenate all clips
+        concat_video = f"/tmp/{job_id}_concat.mp4"
+        concat_cmd = [
+            'ffmpeg', '-f', 'concat', '-safe', '0', '-i', concat_file,
+            '-c', 'copy', '-y', concat_video
+        ]
+        subprocess.run(concat_cmd, check=True, capture_output=True)
+
+        # Add audio
+        video_with_audio = f"/tmp/{job_id}_with_audio.mp4"
+        audio_cmd = [
+            'ffmpeg', '-i', concat_video, '-i', audio_path,
+            '-c:v', 'copy', '-c:a', 'aac', '-shortest',
+            '-y', video_with_audio
+        ]
+        subprocess.run(audio_cmd, check=True, capture_output=True)
 
         # ======================================================================
-        # CRITICAL: ADD SUBTITLES WITH FFMPEG (FAST!)
+        # ADD SUBTITLES WITH FFMPEG
         # ======================================================================
         if config.get('subtitles_enabled', False):
             update_job_status(job_id, 4, 90, 'Adding subtitles with FFmpeg...')
             
-            # Get word timestamps from first sentence (all have same word_timestamps)
             word_timestamps = timestamps[0].get('word_timestamps', [])
+            script_lines_data = timestamps[0].get('script_lines', script_lines)
             
             if word_timestamps:
-                # Group words into 2-3 word chunks
-                subtitle_chunks = group_words_into_chunks(word_timestamps, words_per_chunk=3)
+                # Group words into chunks with original punctuation
+                subtitle_chunks = group_words_into_chunks(
+                    word_timestamps, 
+                    words_per_chunk=3, 
+                    script_lines=script_lines_data
+                )
                 
-                # Generate ASS subtitle file (supports styling)
+                # Generate ASS subtitle file
                 ass_path = f"/tmp/{job_id}_subtitles.ass"
                 generate_ass_subtitles(subtitle_chunks, ass_path)
                 
-                # Apply subtitles with FFmpeg (FAST!)
+                # Apply subtitles
                 output_path = f"/tmp/{job_id}_final_video.mp4"
-                ffmpeg_cmd = [
-                    'ffmpeg', '-i', temp_video_path,
+                subtitle_cmd = [
+                    'ffmpeg', '-i', video_with_audio,
                     '-vf', f"ass={ass_path}",
-                    '-c:a', 'copy',  # Don't re-encode audio
-                    '-y',  # Overwrite
-                    output_path
+                    '-c:a', 'copy',
+                    '-y', output_path
                 ]
-                
-                subprocess.run(ffmpeg_cmd, check=True, capture_output=True)
-                print("✅ FFmpeg subtitles added in ~30 seconds")
+                subprocess.run(subtitle_cmd, check=True, capture_output=True)
+                print("✅ FFmpeg subtitles added")
             else:
-                # No word timestamps, just copy the video
-                output_path = temp_video_path
+                output_path = video_with_audio
         else:
-            output_path = temp_video_path
+            output_path = video_with_audio
 
+        # Read final video
         with open(output_path, 'rb') as f:
             video_bytes = f.read()
 
-        # Save video and audio to volume
+        # Save to volume
         volume_video_path = OUTPUT_VOLUME_PATH / f"{job_id}_video.mp4"
         volume_audio_path = OUTPUT_VOLUME_PATH / f"{job_id}_audio.mp3"
         
@@ -2036,45 +2189,45 @@ def create_video(job_id: str, script_lines: List[Dict], audio_data: bytes,
         with open(volume_audio_path, 'wb') as f:
             f.write(audio_data)
         
-        # Generate standalone SRT file for download
+        # Generate SRT for download (optional)
         if config.get('subtitles_enabled', False) and word_timestamps:
             subtitle_path = OUTPUT_VOLUME_PATH / f"{job_id}_subtitles.srt"
-            subtitle_chunks = group_words_into_chunks(word_timestamps, words_per_chunk=3)
+            script_lines_data = timestamps[0].get('script_lines', script_lines)
+            subtitle_chunks = group_words_into_chunks(
+                word_timestamps, 
+                words_per_chunk=3, 
+                script_lines=script_lines_data
+            )
             srt_content = generate_srt_from_chunks(subtitle_chunks)
             with open(subtitle_path, 'w', encoding='utf-8') as f:
                 f.write(srt_content)
-            print(f"✅ SRT file generated for download")
 
-        # SINGLE ATOMIC COMMIT
         output_volume.commit()
         print(f"✅ All files saved to volume")
         
-        # Verify
         import time
         time.sleep(1)
         output_volume.reload()
-        
-        if not volume_video_path.exists():
-            print("⚠️ Video verification failed, retrying commit...")
-            output_volume.commit()
-            time.sleep(2)
-            output_volume.reload()
-        
-        print(f"✅ Video confirmed in volume: {volume_video_path.exists()}")
+        print(f"✅ Video confirmed: {volume_video_path.exists()}")
 
-        # Cleanup temp files
-        temp_files = [audio_path, temp_video_path, output_path]
+        # Cleanup
+        temp_files = [audio_path, concat_file, concat_video, video_with_audio, output_path]
         if config.get('subtitles_enabled', False):
             temp_files.append(ass_path)
-        for line_num in image_data.keys():
-            temp_files.append(f"/tmp/{job_id}_line_{line_num}.png")
-            temp_files.append(f"/tmp/{job_id}_line_{line_num}_video.mp4")
+        for path, _, _, i in clip_paths:
+            temp_files.append(path)
+            temp_files.append(f"/tmp/{job_id}_img_{i:03d}.png")
+            temp_files.append(f"/tmp/{job_id}_clip_{i:03d}.mp4")
+            temp_files.append(f"/tmp/{job_id}_trimmed_{i:03d}.mp4")
+            temp_files.append(f"/tmp/{job_id}_fade_{i:03d}.mp4")
+            temp_files.append(f"/tmp/{job_id}_extended_{i:03d}.mp4")
+        
         for p in temp_files:
             if os.path.exists(p):
                 try:
                     os.remove(p)
                 except Exception as e:
-                    print(f"⚠️ Failed to cleanup {p}: {e}")
+                    pass
 
         return video_bytes
 
