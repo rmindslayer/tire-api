@@ -19,7 +19,7 @@ import sqlite3
 
 # Define plan limits
 PLAN_LIMITS = {
-    "free": 20,
+    "free": 25,
     "starter": 15,      # max 5 videos per month
     "pro": 50,      # max 20 videos per month
     "elite": 100
@@ -33,7 +33,7 @@ PLAN_LIMITS = {
 
 
 # Create Modal app
-app = modal.App("test")
+app = modal.App("beta")
 
 # ============================================================================
 # VOLUME SETUP FOR INSTANTID
@@ -190,10 +190,7 @@ image = (
         "google-auth",
         "google-genai" 
     )
-    .add_local_file(
-        local_path="images/image_9.png",
-        remote_path="/volcano_image.png"
-    )
+    
 )
 
 # ============================================================================
@@ -216,7 +213,91 @@ def update_job_status(job_id: str, step: int, progress: int, message: str):
 # ============================================================================
 # API LAYER (unchanged except config validation)
 # ============================================================================
+
+@app.function(
+    image=gpu_image,
+    timeout=60,
+    secrets=[modal.Secret.from_name("custom-secret")],
+    volumes={OUTPUT_VOLUME_PATH: output_volume}
+)
+def generate_voice_preview(voice_id: str) -> Optional[bytes]:
+    """Generate a short preview audio for a voice"""
+    import boto3
+    import os
+    
+    try:
+        # Check if preview already exists in volume
+        preview_path = OUTPUT_VOLUME_PATH / f"voice_preview_{voice_id}.mp3"
         
+        if preview_path.exists():
+            with open(preview_path, 'rb') as f:
+                return f.read()
+        
+        # Generate new preview
+        polly = boto3.client(
+            'polly',
+            region_name='us-east-1',
+            aws_access_key_id=os.environ['ACCESS_KEY'],
+            aws_secret_access_key=os.environ['SECRETACESS_KEY']
+        )
+        
+        preview_text = "Hello! This is a preview of my voice. I can narrate your videos with clarity and emotion."
+        
+        audio_response = polly.synthesize_speech(
+            Text=preview_text,
+            VoiceId=voice_id,
+            Engine="neural",
+            OutputFormat="mp3"
+        )
+        
+        audio_data = audio_response['AudioStream'].read()
+        
+        # Save to volume for future use
+        with open(preview_path, 'wb') as f:
+            f.write(audio_data)
+        output_volume.commit()
+        
+        return audio_data
+        
+    except Exception as e:
+        print(f"Voice preview error: {e}")
+        return None
+
+
+# ============================================================================
+# CUSTOM MEDIA UPLOAD HANDLING
+# ============================================================================
+@app.function(
+    image=api_image,
+    volumes={OUTPUT_VOLUME_PATH: output_volume}
+)
+def save_custom_media(job_id: str, line_number: int, media_base64: str, media_type: str) -> bool:
+    """Save user-uploaded custom media (image or video) for a specific line"""
+    import base64
+    
+    try:
+        media_bytes = base64.b64decode(media_base64)
+        
+        if media_type == 'image':
+            media_path = OUTPUT_VOLUME_PATH / f"{job_id}_custom_image_{line_number}.png"
+        elif media_type == 'video':
+            media_path = OUTPUT_VOLUME_PATH / f"{job_id}_custom_video_{line_number}.mp4"
+        else:
+            return False
+        
+        with open(media_path, 'wb') as f:
+            f.write(media_bytes)
+        
+        output_volume.commit()
+        
+        print(f"✅ Saved custom {media_type} for job {job_id}, line {line_number}")
+        return True
+        
+    except Exception as e:
+        print(f"Custom media save error: {e}")
+        return False
+
+
 @app.function(
     image=image,  # Use the VEO image you defined
     secrets=[modal.Secret.from_name("GOOGLE_APPLICATION_CREDENTIALS_JSON")],
@@ -315,7 +396,7 @@ def api():
     
     # Define plan limits
     PLAN_LIMITS = {
-    "free": 20,
+    "free": 25,
     "starter": 15,      # max 5 videos per month
     "pro": 50,      # max 20 videos per month
     "elite": 100
@@ -482,6 +563,52 @@ def api():
             'timestamp': datetime.now().isoformat(),
             'service': 'api-layer'
         })
+    
+    @web_app.route('/api/voice-preview/<voice_id>', methods=['GET'])
+    def get_voice_preview(voice_id):
+        from flask import jsonify
+        """Get voice preview audio"""
+        try:
+            audio_data = generate_voice_preview.remote(voice_id)
+            
+            if not audio_data:
+                return jsonify({'error': 'Failed to generate preview'}), 500
+            
+            return Response(
+                audio_data,
+                mimetype='audio/mp3',
+                headers={
+                    'Content-Disposition': f'inline; filename=voice_preview_{voice_id}.mp3',
+                    'Cache-Control': 'public, max-age=604800'  # Cache for 1 week
+                }
+            )
+        except Exception as e:
+            return jsonify({'error': str(e)}), 500
+
+
+    @web_app.route('/api/upload-custom-media', methods=['POST'])
+    def upload_custom_media():
+        from flask import jsonify
+        """Upload custom media for a specific line"""
+        try:
+            data = request.json
+            job_id = data.get('job_id')
+            line_number = data.get('line_number')
+            media_base64 = data.get('media_base64')
+            media_type = data.get('media_type')  # 'image' or 'video'
+            
+            if not all([job_id, line_number, media_base64, media_type]):
+                return jsonify({'error': 'Missing required fields'}), 400
+            
+            success = save_custom_media.remote(job_id, line_number, media_base64, media_type)
+            
+            if success:
+                return jsonify({'status': 'success', 'message': 'Media uploaded'})
+            else:
+                return jsonify({'error': 'Failed to save media'}), 500
+                
+        except Exception as e:
+            return jsonify({'error': str(e)}), 500
 
     @web_app.route('/api/generate', methods=['POST'])
     def start_generation():
@@ -590,23 +717,33 @@ def api():
 
     @web_app.route('/api/download/<job_id>/<file_type>', methods=['GET'])
     def download_file(job_id, file_type):
+        import time
+        
         try:
             # Don't require job to be in job_storage - just check volume
             output_volume.reload()
-
+            
             if file_type == 'video':
                 video_path = OUTPUT_VOLUME_PATH / f"{job_id}_video.mp4"
-                
+
                 print(f"🔍 Download request: {job_id}/video")
                 print(f"   Path: {video_path}")
                 print(f"   Exists: {video_path.exists()}")
-                
+
                 if not video_path.exists():
-                    return jsonify({
-                        'error': 'Video not found',
-                        'job_id': job_id,
-                        'hint': 'Video may still be processing or generation failed'
-                    }), 404
+                    # 🕐 Retry loop (Option 1)
+                    for _ in range(5):
+                        time.sleep(2)
+                        if video_path.exists():
+                            print(f"   ✅ File appeared after retry")
+                            break
+
+                    if not video_path.exists():
+                        return jsonify({
+                            'error': 'Video not found',
+                            'job_id': job_id,
+                            'hint': 'Video may still be processing or generation failed'
+                        }), 404
                 
                 with open(video_path, 'rb') as f:
                     video_bytes = f.read()
@@ -992,27 +1129,18 @@ def get_fallback_script(topic: str, style: str) -> List[Dict]:
     timeout=600,
     secrets=[modal.Secret.from_name("custom-secret")],
 )
-
-
-
 def generate_tts_audio(job_id: str, script_lines: List[Dict], config: Dict) -> Tuple[Optional[bytes], List[Dict]]:
     """
     Generate TTS audio with Amazon Polly and return sentence-level timestamps
-    in the same format as Unreal Speech.
+    WITH word-level data embedded for subtitles.
     """
-
     import boto3
     import os
     import json
-    from io import BytesIO
-    from typing import List, Dict, Tuple, Optional
-    import time
+    
     try:
         full_text = " ".join([line['text'] for line in script_lines])
-
-        # Optional: simulate job status update like Unreal Speech
-        if "update_job_status" in globals():
-            update_job_status(job_id, 2, 40, "Generating speech audio...")
+        update_job_status(job_id, 2, 40, "Generating speech audio...")
 
         # Initialize Polly client
         polly = boto3.client(
@@ -1049,20 +1177,125 @@ def generate_tts_audio(job_id: str, script_lines: List[Dict], config: Dict) -> T
                 "value": entry["value"]
             })
 
-        # --- 3. Calculate word end times using next word or estimate last word ---
+        # --- 3. Calculate word end times ---
         for i in range(len(word_timestamps) - 1):
             word_timestamps[i]["end"] = word_timestamps[i+1]["start"]
         if word_timestamps:
-            word_timestamps[-1]["end"] = word_timestamps[-1]["start"] + 0.3  # estimate last word
+            word_timestamps[-1]["end"] = word_timestamps[-1]["start"] + 0.3
 
-        # --- 4. Convert to sentence-level timestamps ---
+        # --- 4. Convert to sentence-level timestamps (for clip timing) ---
         sentence_timestamps = convert_word_to_sentence_timestamps(word_timestamps, script_lines)
+        
+        # --- 5. CRITICAL: Embed word data for subtitle generation ---
+        for sentence in sentence_timestamps:
+            sentence['word_timestamps'] = word_timestamps
 
         return audio_data, sentence_timestamps
 
     except Exception as e:
         print(f"TTS error: {e}")
         return None, []
+
+# ============================================================================
+# NEW: Helper Functions for Word-Based Subtitles
+# ============================================================================
+def group_words_into_chunks(word_timestamps: List[Dict], words_per_chunk: int = 3) -> List[Dict]:
+    """
+    Group word-level timestamps into 2-3 word chunks for YouTube Shorts style subtitles.
+    Example: "Hello world how are you doing" -> ["Hello world how", "are you doing"]
+    """
+    chunks = []
+    
+    for i in range(0, len(word_timestamps), words_per_chunk):
+        chunk_words = word_timestamps[i:i+words_per_chunk]
+        
+        if not chunk_words:
+            continue
+        
+        text = " ".join([w['value'] for w in chunk_words])
+        start = chunk_words[0]['start']
+        end = chunk_words[-1]['end']
+        
+        chunks.append({
+            "text": text,
+            "start": start,
+            "end": end,
+            "duration": end - start
+        })
+    
+    return chunks
+
+
+def generate_ass_subtitles(subtitle_chunks: List[Dict], output_path: str):
+    """
+    Generate ASS subtitle file with YouTube Shorts styling:
+    - Bold white text with black outline (3px)
+    - Shadow (2px) for depth
+    - Semi-transparent black background box
+    - Centered at bottom (40px margin)
+    - Large readable font (52px for 720x1280)
+    """
+    
+    def format_ass_time(seconds: float) -> str:
+        """Convert seconds to ASS time format (H:MM:SS.CS)"""
+        hours = int(seconds // 3600)
+        minutes = int((seconds % 3600) // 60)
+        secs = int(seconds % 60)
+        centisecs = int((seconds % 1) * 100)
+        return f"{hours}:{minutes:02d}:{secs:02d}.{centisecs:02d}"
+    
+    # ASS header with professional styling
+    ass_content = """[Script Info]
+Title: YouTube Shorts Subtitles
+ScriptType: v4.00+
+WrapStyle: 0
+PlayResX: 720
+PlayResY: 1280
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,52,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,2,2,10,10,40,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    
+    # Add each subtitle chunk
+    for chunk in subtitle_chunks:
+        start = format_ass_time(chunk['start'])
+        end = format_ass_time(chunk['end'])
+        text = chunk['text']
+        
+        # Escape special characters for ASS format
+        text = text.replace('\n', '\\N')
+        
+        ass_content += f"Dialogue: 0,{start},{end},Default,,0,0,0,,{text}\n"
+    
+    # Write file
+    with open(output_path, 'w', encoding='utf-8') as f:
+        f.write(ass_content)
+    
+    print(f"✅ ASS subtitles generated: {len(subtitle_chunks)} chunks")
+
+
+def generate_srt_from_chunks(subtitle_chunks: List[Dict]) -> str:
+    """Generate SRT file from word chunks for download"""
+    def format_timestamp(seconds: float) -> str:
+        hours = int(seconds // 3600)
+        minutes = int((seconds % 3600) // 60)
+        secs = int(seconds % 60)
+        millis = int((seconds % 1) * 1000)
+        return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
+    
+    srt_content = ""
+    for idx, chunk in enumerate(subtitle_chunks, 1):
+        srt_content += f"{idx}\n"
+        srt_content += f"{format_timestamp(chunk['start'])} --> {format_timestamp(chunk['end'])}\n"
+        srt_content += f"{chunk['text']}\n\n"
+    
+    return srt_content
+
 
 
 def convert_word_to_sentence_timestamps(word_timestamps: List[Dict], script_lines: List[Dict]) -> List[Dict]:
@@ -1280,7 +1513,7 @@ def generate_images(job_id: str, script_lines: List[Dict], config: Dict,
                     veo_data: Dict[int, bytes]) -> Dict[int, bytes]:
     """
     Generate ONLY static images (no VEO calls!)
-    VEO data is passed in from the CPU orchestrator
+    Checks for custom user-uploaded media first
     """
     import torch
     from diffusers import StableDiffusionXLPipeline, DPMSolverMultistepScheduler
@@ -1291,28 +1524,50 @@ def generate_images(job_id: str, script_lines: List[Dict], config: Dict,
     update_job_status(job_id, 3, 78, 'Starting static image generation...')
     
     try:
-        # Start with VEO data (already generated by CPU function)
         image_data = dict(veo_data)
         
         print(f"📥 Received {len(veo_data)} VEO videos from orchestrator")
         
-        # Load VEO videos from volume if needed (backup in case memory passing fails)
+        # LOAD VEO videos from volume
         for line in script_lines:
             if line.get('is_animated', False):
                 line_num = line['line_number']
                 if line_num not in image_data:
-                    # Try loading from volume
                     video_path = OUTPUT_VOLUME_PATH / f"{job_id}_veo_line_{line_num}.mp4"
                     if video_path.exists():
                         with open(video_path, 'rb') as f:
                             image_data[line_num] = f.read()
                         print(f"✅ Loaded VEO video for line {line_num} from volume")
         
-        # Filter to only static lines
-        static_lines = [line for line in script_lines if not line.get('is_animated', False)]
+        # CHECK FOR CUSTOM USER MEDIA (NEW!)
+        for line in script_lines:
+            line_num = line['line_number']
+            
+            # Check for custom video
+            custom_video_path = OUTPUT_VOLUME_PATH / f"{job_id}_custom_video_{line_num}.mp4"
+            if custom_video_path.exists():
+                with open(custom_video_path, 'rb') as f:
+                    image_data[line_num] = f.read()
+                print(f"✅ Using custom video for line {line_num}")
+                continue
+            
+            # Check for custom image
+            custom_image_path = OUTPUT_VOLUME_PATH / f"{job_id}_custom_image_{line_num}.png"
+            if custom_image_path.exists():
+                with open(custom_image_path, 'rb') as f:
+                    image_data[line_num] = f.read()
+                print(f"✅ Using custom image for line {line_num}")
+                continue
+        
+        # Filter to only static lines that don't have custom media
+        static_lines = [
+            line for line in script_lines 
+            if not line.get('is_animated', False) 
+            and line['line_number'] not in image_data
+        ]
         
         if not static_lines:
-            update_job_status(job_id, 3, 90, 'All clips ready (no static images needed)!')
+            update_job_status(job_id, 3, 90, 'All clips ready (custom media + generated)!')
             return image_data
         
         print(f"🎨 Generating {len(static_lines)} static images...")
@@ -1595,41 +1850,84 @@ def generate_images(job_id: str, script_lines: List[Dict], config: Dict,
         print(f"Image generation error: {e}")
         raise
 
+
+@app.function(
+    image=gpu_image,
+    timeout=300,
+    volumes={OUTPUT_VOLUME_PATH: output_volume}
+)
+def generate_subtitles(job_id: str, timestamps: List[Dict]) -> str:
+    """Generate SRT subtitle file from timestamps"""
+    
+    def format_timestamp(seconds: float) -> str:
+        """Convert seconds to SRT timestamp format (HH:MM:SS,mmm)"""
+        hours = int(seconds // 3600)
+        minutes = int((seconds % 3600) // 60)
+        secs = int(seconds % 60)
+        millis = int((seconds % 1) * 1000)
+        return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
+    
+    srt_content = ""
+    
+    for idx, segment in enumerate(timestamps, 1):
+        start = segment['start']
+        end = segment['end']
+        text = segment['text']
+        
+        srt_content += f"{idx}\n"
+        srt_content += f"{format_timestamp(start)} --> {format_timestamp(end)}\n"
+        srt_content += f"{text}\n\n"
+    
+    # Save to volume
+    subtitle_path = OUTPUT_VOLUME_PATH / f"{job_id}_subtitles.srt"
+    with open(subtitle_path, 'w', encoding='utf-8') as f:
+        f.write(srt_content)
+    
+    output_volume.commit()
+    
+    print(f"✅ Subtitles generated: {len(timestamps)} segments")
+    return srt_content
+
+
+
 # ============================================================================
 # STEP 4: Video Assembly (unchanged)
+# ============================================================================
+# ============================================================================
+# STEP 4: Video Assembly (UPDATED - with inline subtitles)
 # ============================================================================
 @app.function(
     image=gpu_image,
     timeout=900,
     volumes={OUTPUT_VOLUME_PATH: output_volume}
 )
-def create_video(job_id: str, script_lines: List[Dict], audio_data: bytes, timestamps: List[Dict],
-                 image_data: Dict[int, bytes], config: Dict) -> Optional[bytes]:
-    from moviepy.editor import ImageClip, VideoFileClip, concatenate_videoclips, AudioFileClip, CompositeVideoClip, vfx
+def create_video(job_id: str, script_lines: List[Dict], audio_data: bytes, 
+                 timestamps: List[Dict], image_data: Dict[int, bytes], 
+                 config: Dict) -> Optional[bytes]:
     import os
+    import subprocess
+    from moviepy.editor import (
+        ImageClip, VideoFileClip, concatenate_videoclips, AudioFileClip, vfx
+    )
 
     update_job_status(job_id, 4, 85, 'Assembling video...')
 
     try:
-        # --- Write audio to file ---
+        # Write audio to file
         audio_path = f"/tmp/{job_id}_audio.mp3"
         with open(audio_path, 'wb') as f:
             f.write(audio_data)
-
-        # --- Load audio clip ---
         audio = AudioFileClip(audio_path)
 
-        # --- Collect durations ---
         durations = {t["line_number"]: t.get("duration", 4.0) for t in timestamps}
         clips = []
 
-        # --- Build clips (images or videos) with effects ---
+        # Build media clips (unchanged)
         for i, line in enumerate(script_lines):
             line_num = line["line_number"]
             duration = durations.get(line_num, 4.0)
             media_bytes = image_data.get(line_num)
 
-            # CRITICAL FIX: Skip if no media data (VEO failed or image failed)
             if not media_bytes:
                 print(f"⚠️ No media data for line {line_num}, skipping...")
                 continue
@@ -1637,103 +1935,140 @@ def create_video(job_id: str, script_lines: List[Dict], audio_data: bytes, times
             is_animated = line.get('is_animated', False)
 
             if is_animated:
-                # This is a VEO video clip
                 video_path = f"/tmp/{job_id}_line_{line_num}_video.mp4"
                 try:
                     with open(video_path, 'wb') as f:
                         f.write(media_bytes)
-                    
                     video_clip = VideoFileClip(video_path).set_duration(duration)
-                    
-                    # Fade in/out for first/last clip
                     if i == 0:
                         video_clip = video_clip.fx(vfx.fadein, 0.5)
                     if i == len(script_lines) - 1:
                         video_clip = video_clip.fx(vfx.fadeout, 0.5)
-                    
                     clips.append(video_clip)
-                    print(f"✅ Added VEO video for line {line_num}")
-                    
+                    print(f"✅ Added video for line {line_num}")
                 except Exception as e:
-                    print(f"⚠️ Failed to load VEO video for line {line_num}: {e}")
+                    print(f"⚠️ Failed to load video for line {line_num}: {e}")
                     continue
-                    
             else:
-                # This is a static image
                 image_path = f"/tmp/{job_id}_line_{line_num}.png"
                 try:
                     with open(image_path, 'wb') as f:
                         f.write(media_bytes)
-
-                    # Base image clip
                     image_clip = ImageClip(image_path, duration=duration)
-
-                    # Subtle Ken Burns zoom
                     image_clip = image_clip.fx(vfx.resize, lambda t: 1 + 0.02 * t)
-
-                    # Fade in/out for first/last clip
                     if i == 0:
                         image_clip = image_clip.fx(vfx.fadein, 0.5)
                     if i == len(script_lines) - 1:
                         image_clip = image_clip.fx(vfx.fadeout, 0.5)
-
                     clips.append(image_clip)
                     print(f"✅ Added image for line {line_num}")
-                    
                 except Exception as e:
                     print(f"⚠️ Failed to load image for line {line_num}: {e}")
                     continue
 
-        # CRITICAL FIX: Check if we have ANY clips before proceeding
         if not clips:
-            error_msg = "No valid clips to create video (all media generation failed)"
-            print(f"❌ {error_msg}")
-            raise Exception(error_msg)
+            raise Exception("No valid clips to create video")
+        print(f"✅ Successfully loaded {len(clips)} clips")
 
-        print(f"✅ Successfully loaded {len(clips)} clips out of {len(script_lines)} lines")
-
-        # --- Extend last clip to match audio duration ---
+        # Extend last clip to match audio
         total_duration = sum(c.duration for c in clips)
         if total_duration < audio.duration:
             clips[-1] = clips[-1].set_duration(clips[-1].duration + (audio.duration - total_duration))
 
-        # --- Combine all clips with crossfade ---
-        final_video = concatenate_videoclips(clips, method="compose", padding=-0.5).set_audio(audio).set_duration(audio.duration)
+        # Combine clips
+        final_video = concatenate_videoclips(clips, method="compose", padding=-0.5)
+        final_video = final_video.set_audio(audio).set_duration(audio.duration)
 
-        # --- Write output ---
-        output_path = f"/tmp/{job_id}_final_video.mp4"
+        # Write video WITHOUT subtitles first
+        temp_video_path = f"/tmp/{job_id}_no_subs.mp4"
         final_video.write_videofile(
-            output_path,
+            temp_video_path,
             fps=24,
             codec="libx264",
             audio_codec="aac",
             threads=4,
         )
 
-        # --- Read result bytes ---
+        # ======================================================================
+        # CRITICAL: ADD SUBTITLES WITH FFMPEG (FAST!)
+        # ======================================================================
+        if config.get('subtitles_enabled', False):
+            update_job_status(job_id, 4, 90, 'Adding subtitles with FFmpeg...')
+            
+            # Get word timestamps from first sentence (all have same word_timestamps)
+            word_timestamps = timestamps[0].get('word_timestamps', [])
+            
+            if word_timestamps:
+                # Group words into 2-3 word chunks
+                subtitle_chunks = group_words_into_chunks(word_timestamps, words_per_chunk=3)
+                
+                # Generate ASS subtitle file (supports styling)
+                ass_path = f"/tmp/{job_id}_subtitles.ass"
+                generate_ass_subtitles(subtitle_chunks, ass_path)
+                
+                # Apply subtitles with FFmpeg (FAST!)
+                output_path = f"/tmp/{job_id}_final_video.mp4"
+                ffmpeg_cmd = [
+                    'ffmpeg', '-i', temp_video_path,
+                    '-vf', f"ass={ass_path}",
+                    '-c:a', 'copy',  # Don't re-encode audio
+                    '-y',  # Overwrite
+                    output_path
+                ]
+                
+                subprocess.run(ffmpeg_cmd, check=True, capture_output=True)
+                print("✅ FFmpeg subtitles added in ~30 seconds")
+            else:
+                # No word timestamps, just copy the video
+                output_path = temp_video_path
+        else:
+            output_path = temp_video_path
+
         with open(output_path, 'rb') as f:
             video_bytes = f.read()
 
-        # --- Save to volume ---
+        # Save video and audio to volume
         volume_video_path = OUTPUT_VOLUME_PATH / f"{job_id}_video.mp4"
         volume_audio_path = OUTPUT_VOLUME_PATH / f"{job_id}_audio.mp3"
         
         with open(volume_video_path, 'wb') as f:
             f.write(video_bytes)
-        
         with open(volume_audio_path, 'wb') as f:
             f.write(audio_data)
         
-        output_volume.commit()
-        
-        print(f"✅ Video saved to volume: {volume_video_path}")
+        # Generate standalone SRT file for download
+        if config.get('subtitles_enabled', False) and word_timestamps:
+            subtitle_path = OUTPUT_VOLUME_PATH / f"{job_id}_subtitles.srt"
+            subtitle_chunks = group_words_into_chunks(word_timestamps, words_per_chunk=3)
+            srt_content = generate_srt_from_chunks(subtitle_chunks)
+            with open(subtitle_path, 'w', encoding='utf-8') as f:
+                f.write(srt_content)
+            print(f"✅ SRT file generated for download")
 
-        # --- Cleanup temp files ---
-        temp_files = [audio_path, output_path]
+        # SINGLE ATOMIC COMMIT
+        output_volume.commit()
+        print(f"✅ All files saved to volume")
+        
+        # Verify
+        import time
+        time.sleep(1)
+        output_volume.reload()
+        
+        if not volume_video_path.exists():
+            print("⚠️ Video verification failed, retrying commit...")
+            output_volume.commit()
+            time.sleep(2)
+            output_volume.reload()
+        
+        print(f"✅ Video confirmed in volume: {volume_video_path.exists()}")
+
+        # Cleanup temp files
+        temp_files = [audio_path, temp_video_path, output_path]
+        if config.get('subtitles_enabled', False):
+            temp_files.append(ass_path)
         for line_num in image_data.keys():
             temp_files.append(f"/tmp/{job_id}_line_{line_num}.png")
             temp_files.append(f"/tmp/{job_id}_line_{line_num}_video.mp4")
-        
         for p in temp_files:
             if os.path.exists(p):
                 try:
@@ -1748,8 +2083,6 @@ def create_video(job_id: str, script_lines: List[Dict], audio_data: bytes, times
         import traceback
         traceback.print_exc()
         return None
-
-
 # ============================================================================
 # MAIN ORCHESTRATION
 # ============================================================================
@@ -2016,20 +2349,21 @@ def list():
     timeout=60,
     volumes={OUTPUT_VOLUME_PATH: output_volume}
 )
-def download_video_from_volume(job_id: str):
-    """Download video from volume to local machine"""
+def download_video_from_volume(job_id: str) -> bytes:
+    """Download video from Modal volume and return bytes"""
     video_path = OUTPUT_VOLUME_PATH / f"{job_id}_video.mp4"
     
     if not video_path.exists():
-        print(f"❌ Video not found: {video_path}")
+        print(f"❌ Video not found in volume: {video_path}")
         return None
     
-    # Read video from volume
+    # Read from volume
     with open(video_path, 'rb') as f:
         video_bytes = f.read()
     
-    print(f"✅ Downloaded {len(video_bytes) / (1024*1024):.2f} MB")
+    print(f"✅ Video read from volume: {len(video_bytes)/(1024*1024):.2f} MB")
     return video_bytes
+
 
 @app.local_entrypoint()
 def download(job_id: str, output_file: str = "video.mp4"):
@@ -2426,3 +2760,6 @@ def compare():
     result = compare_volume_to_storage.remote()
     print(f"\n📊 Result: {result}")
     return result
+
+
+
